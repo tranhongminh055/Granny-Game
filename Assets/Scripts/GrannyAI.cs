@@ -1,11 +1,8 @@
 using System.Collections;
-using System.Linq;
 using UnityEngine;
 using UnityEngine.AI;
-using UnityEngine.SceneManagement;
 
 [RequireComponent(typeof(NavMeshAgent))]
-[RequireComponent(typeof(Animator))]
 public class GrannyAI : MonoBehaviour
 {
     [Header("References")]
@@ -25,331 +22,555 @@ public class GrannyAI : MonoBehaviour
     public float investigateTimeout = 6f;
     public float soundReactionRadius = 20f;
 
+    [Header("Debug")]
+    public bool debugLogs = true;
+
+    private enum State { Wander, Investigate, Chase, Attack }
+    private State state = State.Wander;
+
     private int currentWanderIndex = 0;
     private Vector3 investigateTarget;
     private float investigateTimer = 0f;
     private float lastSeenTime = -999f;
     private Vector3 lastKnownPlayerPos;
-    private bool warnedOffNavMesh = false;
-
-    private enum State { Wander, Investigate, Chase, Attack }
-    private State state = State.Wander;
     private bool isAttacking = false;
     private bool playerCaught = false;
+    private float nextDebugTime = 0f;
+    private float directChaseUntil = 0f;
+    private Vector3 lastProgressPos;
+    private float stuckTimer = 0f;
+    private NavMeshPath reusablePath;
+
+    // Position we decided this frame. Applied in LateUpdate so that
+    // neither the Animator nor the NavMeshAgent can snap Granny back.
+    private Vector3 desiredPosition;
+    private Quaternion desiredRotation;
 
     void Awake()
     {
+        // Leftover invisible "GrannyParent" objects also carry this script.
+        // An AI with no visible mesh must not chase / kill the player.
+        if (GetComponentInChildren<Renderer>() == null)
+        {
+            if (debugLogs)
+                Debug.Log($"[GrannyAI] '{name}' has no visible mesh -> AI disabled.");
+            NavMeshAgent a = GetComponent<NavMeshAgent>();
+            if (a != null) a.enabled = false;
+            enabled = false;
+            return;
+        }
+
         if (player == null)
         {
             GameObject p = GameObject.FindGameObjectWithTag("Player");
             if (p != null) player = p.transform;
         }
 
-        if (wanderPoints == null || wanderPoints.Length == 0)
-        {
-            wanderPoints = GameObject.FindGameObjectsWithTag("Waypoint")
-                            .Select(go => go.transform).ToArray();
-        }
-
         if (agent == null) agent = GetComponent<NavMeshAgent>();
         if (animator == null) animator = GetComponent<Animator>();
 
+        // The HorrorAunt model is a static OBJ mesh (no skeleton).
+        // An Animator on its root can only overwrite the root Transform,
+        // which pins Granny in place. Disable root motion / root animator.
+        Animator rootAnimator = GetComponent<Animator>();
+        if (rootAnimator != null)
+        {
+            rootAnimator.applyRootMotion = false;
+            if (GetComponentInChildren<SkinnedMeshRenderer>() == null)
+                rootAnimator.enabled = false;
+        }
         if (animator != null)
             animator.applyRootMotion = false;
 
-        if (agent != null)
-        {
-            agent.speed = wanderSpeed;
-            agent.stoppingDistance = 0.5f;
-            agent.angularSpeed = 240f;
-            agent.acceleration = 16f;
-            agent.isStopped = false;
-        }
+        // We move the Transform ourselves in LateUpdate.
+        agent.updatePosition = false;
+        agent.updateRotation = false;
+        agent.radius = Mathf.Min(agent.radius, 1.2f);
+        agent.angularSpeed = 360f;
+        agent.acceleration = 40f;
+        agent.autoBraking = false;
+        agent.stoppingDistance = 0.5f;
+        agent.speed = wanderSpeed;
+
+        desiredPosition = transform.position;
+        desiredRotation = transform.rotation;
+        lastProgressPos = desiredPosition;
+        reusablePath = new NavMeshPath();
     }
 
     void Start()
     {
-        EnsureOnNavMesh();
+        SnapAgentToNavMesh();
 
-        if (wanderPoints != null && wanderPoints.Length > 0 && agent != null && agent.isOnNavMesh)
-            GoToNextWanderPoint();
+        if (debugLogs)
+            Debug.Log($"[GrannyAI] Start | player={(player ? player.name : "NULL")} | isOnNavMesh={agent.isOnNavMesh} | pos={transform.position}");
+
+        GoToNextWanderPoint();
     }
 
-    bool EnsureOnNavMesh()
+    void SnapAgentToNavMesh()
     {
-        if (agent == null) return false;
-        if (agent.isOnNavMesh) return true;
-
-        if (NavMesh.SamplePosition(transform.position, out NavMeshHit navHit, 25f, NavMesh.AllAreas))
-        {
-            agent.Warp(navHit.position);
-            return agent.isOnNavMesh;
-        }
-
-        if (!warnedOffNavMesh)
-        {
-            warnedOffNavMesh = true;
-            Debug.LogWarning("[GrannyAI] Granny is not on a NavMesh! Bake or enable the NavMeshSurface near Granny.");
-        }
-        return false;
+        if (agent.isOnNavMesh) return;
+        if (NavMesh.SamplePosition(transform.position, out NavMeshHit hit, 30f, NavMesh.AllAreas))
+            agent.Warp(hit.position);
+        else if (debugLogs)
+            Debug.LogWarning("[GrannyAI] Granny is not near any NavMesh. Chase will use direct movement.");
     }
+
+    // ---------------------------------------------------------------- UPDATE
 
     void Update()
     {
-        if (playerCaught || agent == null)
-            return;
+        if (playerCaught || player == null) return;
 
-        if (!EnsureOnNavMesh())
-            return;
+        bool sees = PlayerInSight();
+        float dist = FlatDistance(transform.position, player.position);
 
-        // Check if player visible
-        if (PlayerInSight())
+        if (sees)
         {
             lastSeenTime = Time.time;
             lastKnownPlayerPos = player.position;
-
-            float distance = Vector3.Distance(transform.position, player.position);
-
-            // ✅ if already close enough, attack immediately
-            if (distance <= attackDistance + 0.3f)
-            {
-                if (state != State.Attack && !isAttacking)
-                {
-                    ChangeState(State.Attack);
-                    StartCoroutine(AttackPlayer());
-                    return;
-                }
-            }
-            else
-            {
-                // otherwise chase
-                if (state != State.Chase)
-                    ChangeState(State.Chase);
-            }
+            if (state != State.Chase && state != State.Attack)
+                ChangeState(State.Chase);
         }
-
 
         switch (state)
         {
-            case State.Wander:
-                DoWander();
-                break;
+            case State.Wander: DoWander(); break;
+            case State.Investigate: DoInvestigate(); break;
+            case State.Chase: DoChase(sees, dist); break;
+            case State.Attack: break;
+        }
 
-            case State.Investigate:
-                DoInvestigate();
-                break;
-
-            case State.Chase:
-                DoChase();
-                break;
-
-            case State.Attack:
-                // attack coroutine handles itself
-                break;
+        if (debugLogs && state == State.Chase && Time.time >= nextDebugTime)
+        {
+            nextDebugTime = Time.time + 1f;
+            Debug.Log($"[GrannyAI] Chasing | dist={dist:F1} | sees={sees} | onNavMesh={agent.isOnNavMesh} | path={agent.pathStatus} | direct={Time.time < directChaseUntil} | pos={transform.position}");
         }
     }
 
-    // --- STATE HANDLERS ---
+    void LateUpdate()
+    {
+        if (playerCaught) return;
+
+        // Apply our movement AFTER Animator + NavMeshAgent have run.
+        transform.position = desiredPosition;
+        transform.rotation = desiredRotation;
+
+        // Keep the agent's internal simulation in sync with where we really are.
+        if (agent.isOnNavMesh)
+            agent.nextPosition = FeetPosition(desiredPosition);
+    }
+
+    // ---------------------------------------------------------------- STATES
 
     void DoWander()
     {
-        agent.isStopped = false;
         agent.speed = wanderSpeed;
-        PlayAnim(agent.velocity.magnitude > 0.1f ? "Walk" : "Idle");
+        if (!agent.isOnNavMesh)
+        {
+            SnapAgentToNavMesh();
+            if (!agent.isOnNavMesh && wanderPoints != null && wanderPoints.Length > 0)
+            {
+                Transform wp = wanderPoints[currentWanderIndex % wanderPoints.Length];
+                if (wp != null)
+                {
+                    if (FlatDistance(desiredPosition, wp.position) <= 2f || !MoveDirect(wp.position, wanderSpeed))
+                        currentWanderIndex = (currentWanderIndex + 1) % wanderPoints.Length;
+                }
+                PlayAnim("Walk");
+                return;
+            }
+            return;
+        }
 
-        if (!agent.pathPending && (!agent.hasPath || agent.remainingDistance <= agent.stoppingDistance + 0.5f || agent.pathStatus == NavMeshPathStatus.PathInvalid))
+        if (!agent.pathPending && (!agent.hasPath || agent.pathStatus != NavMeshPathStatus.PathComplete || agent.remainingDistance <= 1.2f))
             GoToNextWanderPoint();
+
+        bool moved = MoveAlongAgentPath(wanderSpeed);
+
+        // Zero-pause continuous patrol: immediately pick next reachable waypoint and keep moving
+        if (!moved || IsStuck(0.4f))
+        {
+            ResetStuckTracker();
+            GoToNextWanderPoint();
+            moved = MoveAlongAgentPath(wanderSpeed);
+        }
+
+        PlayAnim(moved ? "Walk" : "Idle");
     }
 
     void DoInvestigate()
     {
-        agent.isStopped = false;
         agent.speed = wanderSpeed;
-        if (agent.destination != investigateTarget)
+        if (!agent.isOnNavMesh)
+        {
+            SnapAgentToNavMesh();
+            ChangeState(State.Wander);
+            GoToNextWanderPoint();
+            return;
+        }
+
+        if ((agent.destination - investigateTarget).sqrMagnitude > 1f)
             agent.SetDestination(investigateTarget);
 
-        PlayAnim(agent.velocity.magnitude > 0.1f ? "Walk" : "Idle");
+        bool moved = MoveAlongAgentPath(wanderSpeed);
+        PlayAnim("Walk");
 
-        if (!agent.pathPending && agent.remainingDistance <= agent.stoppingDistance + 0.6f)
+        // Never stand still waiting: once reached or blocked, immediately resume continuous patrol
+        bool reachedOrBlocked = !agent.pathPending && (
+            !moved ||
+            agent.remainingDistance <= 1.5f ||
+            agent.pathStatus != NavMeshPathStatus.PathComplete ||
+            IsStuck(0.5f)
+        );
+
+        if (reachedOrBlocked)
         {
-            investigateTimer += Time.deltaTime;
-            if (investigateTimer >= investigateTimeout)
-                ChangeState(State.Wander);
+            ChangeState(State.Wander);
+            GoToNextWanderPoint();
         }
     }
 
-    void DoChase()
+    bool IsStuck(float timeout)
     {
-        if (player == null) return;
+        if (FlatDistance(desiredPosition, lastProgressPos) >= 0.8f)
+        {
+            lastProgressPos = desiredPosition;
+            stuckTimer = 0f;
+            return false;
+        }
+        stuckTimer += Time.deltaTime;
+        return stuckTimer >= timeout;
+    }
 
-        agent.isStopped = false;
-        agent.speed = chaseSpeed;
-        agent.stoppingDistance = Mathf.Max(0.5f, attackDistance * 0.6f);
+    void ResetStuckTracker()
+    {
+        lastProgressPos = desiredPosition;
+        stuckTimer = 0f;
+    }
 
-        // Update chase destination constantly
-        if (agent.isOnNavMesh)
+    void DoChase(bool sees, float dist)
+    {
+        // Close enough -> attack
+        if (dist <= attackDistance + 1.0f)
+        {
+            ChangeState(State.Attack);
+            StartCoroutine(AttackPlayer());
+            return;
+        }
+
+        bool moved = false;
+        Vector3 before = desiredPosition;
+        float expectedStep = chaseSpeed * Time.deltaTime;
+
+        // 1) Use NavMesh only if its path really ends where Granny can attack from
+        //    (Granny may stand on a small, disconnected NavMesh island).
+        if (agent.isOnNavMesh && Time.time >= directChaseUntil)
+        {
+            agent.speed = chaseSpeed;
             agent.SetDestination(player.position);
 
-        PlayAnim(agent.velocity.magnitude > 0.1f ? "Run" : "Idle");
-
-        float dist = Vector3.Distance(transform.position, player.position);
-
-        // ✅ Direct attack if close enough
-        if (dist <= attackDistance + 0.2f && PlayerInSight())
-        {
-            if (!isAttacking)
+            if (!agent.pathPending && agent.hasPath && agent.path.corners.Length >= 2)
             {
-                agent.isStopped = true; // stop to swing
-                ChangeState(State.Attack);
-                StartCoroutine(AttackPlayer());
-                return;
+                Vector3 pathEnd = agent.path.corners[agent.path.corners.Length - 1];
+                bool reachesPlayer = agent.pathStatus == NavMeshPathStatus.PathComplete
+                                     && FlatDistance(pathEnd, player.position) <= attackDistance + 0.5f;
+
+                if (reachesPlayer)
+                {
+                    MoveAlongAgentPath(chaseSpeed);
+                    float stepTaken = FlatDistance(before, desiredPosition);
+                    // A real step is roughly one frame of movement.
+                    // A big jump means we got snapped back onto a NavMesh island -> reject.
+                    moved = stepTaken >= expectedStep * 0.3f && stepTaken <= expectedStep * 1.5f + 0.05f;
+                }
+
+                if (!moved)
+                {
+                    desiredPosition = before;
+                    directChaseUntil = Time.time + 2f; // stop fighting with NavMesh for a while
+                }
             }
         }
 
-        // ✅ If lost sight for too long, investigate
-        if (Time.time - lastSeenTime > memoryDuration)
+        // 2) Fallback: go straight at the player (visible) or their last known position
+        if (!moved)
+        {
+            Vector3 target = sees ? player.position : lastKnownPlayerPos;
+            moved = MoveDirect(target, chaseSpeed);
+        }
+
+        PlayAnim(moved ? "Run" : "Idle");
+
+        // Lost the player for too long -> investigate last known spot
+        if (!sees && Time.time - lastSeenTime > memoryDuration)
         {
             investigateTarget = lastKnownPlayerPos;
-            investigateTimer = 0f;
             ChangeState(State.Investigate);
         }
     }
 
+    // ---------------------------------------------------------------- MOVEMENT
 
-    // --- HELPER METHODS ---
-
-    private void PlayAnim(string stateName)
+    // Moves desiredPosition toward the next corner of the agent path.
+    bool MoveAlongAgentPath(float speed)
     {
-        if (animator != null && animator.runtimeAnimatorController != null)
-            animator.Play(stateName);
+        if (!agent.hasPath || agent.path.corners.Length < 2) return false;
+
+        Vector3[] corners = agent.path.corners;
+        Vector3 navPos = FeetPosition(desiredPosition);
+
+        // Find the first corner that is not basically where we are.
+        if (FlatDistance(navPos, corners[corners.Length - 1]) <= 0.5f)
+            return false;
+
+        Vector3 next = corners[corners.Length - 1];
+        for (int i = 1; i < corners.Length; i++)
+        {
+            if (FlatDistance(navPos, corners[i]) > 0.35f) { next = corners[i]; break; }
+        }
+
+        Vector3 dir = next - navPos;
+        dir.y = 0f;
+        if (dir.sqrMagnitude < 0.0001f) return false;
+
+        Vector3 step = dir.normalized * speed * Time.deltaTime;
+        if (step.sqrMagnitude > dir.sqrMagnitude) step = dir;
+
+        Vector3 newNavPos = navPos + step;
+        // Stick to the NavMesh surface height, keeping the agent's base offset.
+        if (NavMesh.SamplePosition(newNavPos, out NavMeshHit hit, 5f, NavMesh.AllAreas))
+            newNavPos = hit.position;
+
+        desiredPosition = newNavPos + Vector3.up * agent.baseOffset;
+        agent.nextPosition = newNavPos;
+        FaceDirection(dir);
+        return true;
     }
 
-    private void ChangeState(State newState)
+    // Moves straight toward target at constant height, sliding along walls.
+    bool MoveDirect(Vector3 target, float speed)
+    {
+        Vector3 dir = target - desiredPosition;
+        dir.y = 0f;
+        if (dir.sqrMagnitude < 0.01f) return false;
+        dir.Normalize();
+
+        float stepLen = speed * Time.deltaTime;
+        Vector3 move = dir * stepLen;
+
+        if (IsBlocked(desiredPosition, dir, stepLen, out Vector3 wallNormal))
+        {
+            // Try sliding along the wall, then steering left/right around door frames
+            Vector3 slide = Vector3.ProjectOnPlane(dir, wallNormal);
+            slide.y = 0f;
+            Vector3[] options =
+            {
+                slide.sqrMagnitude > 0.01f ? slide.normalized : Vector3.zero,
+                Quaternion.Euler(0f, 45f, 0f) * dir,
+                Quaternion.Euler(0f, -45f, 0f) * dir,
+                Quaternion.Euler(0f, 80f, 0f) * dir,
+                Quaternion.Euler(0f, -80f, 0f) * dir,
+            };
+
+            bool found = false;
+            foreach (Vector3 opt in options)
+            {
+                if (opt == Vector3.zero) continue;
+                if (!IsBlocked(desiredPosition, opt, stepLen, out _))
+                {
+                    move = opt * stepLen;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found)
+            {
+                FaceDirection(dir);
+                return false;
+            }
+        }
+
+        desiredPosition += move;
+        FaceDirection(dir);
+
+        // Re-sync the NavMeshAgent if we're over NavMesh again.
+        if (NavMesh.SamplePosition(FeetPosition(desiredPosition), out NavMeshHit hit, 3f, NavMesh.AllAreas))
+        {
+            if (!agent.isOnNavMesh) agent.Warp(hit.position);
+            else agent.nextPosition = hit.position;
+        }
+        return true;
+    }
+
+    // Sphere-casts at body height, ignoring Granny's and the player's colliders.
+    bool IsBlocked(Vector3 from, Vector3 dir, float distance, out Vector3 normal)
+    {
+        normal = Vector3.zero;
+        const float radius = 0.6f;
+        RaycastHit[] hits = Physics.SphereCastAll(from, radius, dir, distance + 0.3f, ~0, QueryTriggerInteraction.Ignore);
+        float best = float.MaxValue;
+        foreach (RaycastHit h in hits)
+        {
+            if (h.collider == null) continue;
+            Transform t = h.collider.transform;
+            if (t == transform || t.IsChildOf(transform)) continue;
+            if (player != null && (t == player || t.IsChildOf(player))) continue;
+            if (h.distance <= 0f) continue; // already overlapping (e.g. floor) -> ignore
+            if (Vector3.Dot(h.normal, Vector3.up) > 0.7f) continue; // floor-like surface
+            if (h.distance < best) { best = h.distance; normal = h.normal; }
+        }
+        return best < float.MaxValue;
+    }
+
+    void FaceDirection(Vector3 dir)
+    {
+        dir.y = 0f;
+        if (dir.sqrMagnitude < 0.0001f) return;
+        desiredRotation = Quaternion.Slerp(desiredRotation, Quaternion.LookRotation(dir), 10f * Time.deltaTime);
+    }
+
+    void GoToNextWanderPoint()
+    {
+        if (wanderPoints == null || wanderPoints.Length == 0 || !agent.isOnNavMesh) return;
+
+        Vector3 feet = FeetPosition(desiredPosition);
+        int count = wanderPoints.Length;
+        int startIndex = Random.Range(0, count);
+
+        // Pick a waypoint that is actually reachable (PathComplete) and not right next to Granny
+        for (int i = 0; i < count; i++)
+        {
+            int idx = (startIndex + i) % count;
+            Transform wp = wanderPoints[idx];
+            if (wp == null) continue;
+            if (FlatDistance(desiredPosition, wp.position) < 4f) continue;
+
+            if (NavMesh.CalculatePath(feet, wp.position, NavMesh.AllAreas, reusablePath)
+                && reusablePath.status == NavMeshPathStatus.PathComplete
+                && reusablePath.corners.Length >= 2)
+            {
+                currentWanderIndex = idx;
+                agent.SetPath(reusablePath);
+                ResetStuckTracker();
+                return;
+            }
+        }
+
+        // Fallback if no complete waypoint path was found: sample a reachable NavMesh point at least 6 units away
+        for (int attempt = 0; attempt < 10; attempt++)
+        {
+            Vector3 randomOffset = Random.insideUnitSphere * 30f;
+            randomOffset.y = 0f;
+            if (NavMesh.SamplePosition(feet + randomOffset, out NavMeshHit hit, 15f, NavMesh.AllAreas)
+                && FlatDistance(feet, hit.position) >= 6f
+                && NavMesh.CalculatePath(feet, hit.position, NavMesh.AllAreas, reusablePath)
+                && reusablePath.status == NavMeshPathStatus.PathComplete
+                && reusablePath.corners.Length >= 2)
+            {
+                agent.SetPath(reusablePath);
+                ResetStuckTracker();
+                return;
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- HELPERS
+
+    void ChangeState(State newState)
     {
         if (state == newState) return;
-
+        state = newState;
         isAttacking = false;
         investigateTimer = 0f;
+        ResetStuckTracker();
+        if (debugLogs)
+            Debug.Log($"[GrannyAI] State -> {newState} | dist={(player ? FlatDistance(transform.position, player.position).ToString("F1") : "N/A")}");
+    }
 
-        if (newState == State.Wander || newState == State.Investigate)
-            agent.stoppingDistance = 0.5f;
-        else if (newState == State.Chase)
-            agent.stoppingDistance = Mathf.Max(0.5f, attackDistance * 0.6f);
+    void PlayAnim(string stateName)
+    {
+        if (animator != null && animator.enabled && animator.runtimeAnimatorController != null)
+        {
+            int hash = Animator.StringToHash(stateName);
+            if (animator.HasState(0, hash) && animator.GetCurrentAnimatorStateInfo(0).shortNameHash != hash)
+                animator.Play(hash);
+        }
+    }
 
-        if (newState == State.Attack)
-            agent.isStopped = true;
-        else
-            agent.isStopped = false;
+    Vector3 FeetPosition(Vector3 transformPos)
+    {
+        return transformPos - Vector3.up * agent.baseOffset;
+    }
 
-        state = newState;
+    static float FlatDistance(Vector3 a, Vector3 b)
+    {
+        a.y = 0f; b.y = 0f;
+        return Vector3.Distance(a, b);
     }
 
     bool PlayerInSight()
     {
         if (player == null) return false;
 
-        float eyeHeight = agent != null ? Mathf.Max(1.2f, agent.height * 0.5f) : 1.5f;
-        Vector3 origin = transform.position + Vector3.up * eyeHeight;
+        Vector3 origin = transform.position + Vector3.up * 0.5f;
+        CharacterController cc = player.GetComponent<CharacterController>();
+        Vector3 target = cc != null ? player.TransformPoint(cc.center) : player.position + Vector3.up;
 
-        Vector3 targetPos = player.position + Vector3.up * 1.5f;
-        CharacterController playerCC = player.GetComponent<CharacterController>();
-        if (playerCC != null)
-            targetPos = player.TransformPoint(playerCC.center);
-
-        Vector3 toPlayer = targetPos - origin;
+        Vector3 toPlayer = target - origin;
         float dist = toPlayer.magnitude;
         if (dist > viewRadius) return false;
-        if (dist <= 0.01f) return true;
+        if (dist < 0.01f) return true;
 
         Vector3 dir = toPlayer / dist;
-        float angle = Vector3.Angle(transform.forward, dir);
-
-        // Allow detection within view cone, or in close proximity regardless of facing
-        bool withinCone = viewAngle >= 360f || angle <= viewAngle * 0.5f || dist <= viewRadius * 0.4f;
-        if (!withinCone) return false;
+        Vector3 flatDir = new Vector3(dir.x, 0f, dir.z);
+        float angle = Vector3.Angle(transform.forward, flatDir);
+        bool inCone = viewAngle >= 360f || angle <= viewAngle * 0.5f || dist <= viewRadius * 0.4f;
+        if (!inCone) return false;
 
         RaycastHit[] hits = Physics.RaycastAll(origin, dir, dist, ~0, QueryTriggerInteraction.Ignore);
         System.Array.Sort(hits, (a, b) => a.distance.CompareTo(b.distance));
+        Debug.DrawRay(origin, dir * dist, Color.red);
 
-        UnityEngine.Debug.DrawRay(origin, dir * dist, Color.red);
-
-        foreach (RaycastHit hit in hits)
+        foreach (RaycastHit h in hits)
         {
-            if (hit.collider == null) continue;
-            // Ignore Granny's own colliders
-            if (hit.collider.transform == transform || hit.collider.transform.IsChildOf(transform))
-                continue;
-
-            // First obstacle hit: if it's the player, Granny sees them; otherwise a wall blocks sight
-            return hit.collider.transform == player || hit.collider.transform.IsChildOf(player);
+            if (h.collider == null) continue;
+            Transform t = h.collider.transform;
+            if (t == transform || t.IsChildOf(transform)) continue;   // ignore Granny herself
+            return t == player || t.IsChildOf(player);               // first real hit decides
         }
-
-        // No obstacle between Granny and Player
         return true;
     }
 
     public void HearSound(Vector3 soundPosition)
     {
-        if (Vector3.Distance(transform.position, soundPosition) > soundReactionRadius)
-            return;
-
-        if (state == State.Chase || state == State.Attack)
-            return;
-
+        if (Vector3.Distance(transform.position, soundPosition) > soundReactionRadius) return;
+        if (state == State.Chase || state == State.Attack) return;
         investigateTarget = soundPosition;
-        investigateTimer = 0f;
         ChangeState(State.Investigate);
-        agent.SetDestination(investigateTarget);
     }
 
     IEnumerator AttackPlayer()
     {
         isAttacking = true;
-        agent.isStopped = true;
+        PlayAnim("Attack");
+        yield return new WaitForSeconds(0.4f);
 
-        // play attack anim if any (even empty)
-        if (animator != null)
-            animator.Play("Attack");
-
-        // wait a bit to simulate attack duration
-        yield return new WaitForSeconds(0.8f);
-
-        float dist = Vector3.Distance(transform.position, player.position);
-        if (PlayerInSight() && dist <= attackDistance + 0.5f)
-        {
-            PlayerCaught();  // ✅ ensures player dies
-        }
+        if (player != null && FlatDistance(transform.position, player.position) <= attackDistance + 2f)
+            PlayerCaught();
         else
-        {
-            // if missed, resume chase
             ChangeState(State.Chase);
-        }
 
         isAttacking = false;
     }
 
-
     void PlayerCaught()
     {
         playerCaught = true;
-        agent.isStopped = true;
-        animator?.Play("Attack");
-
-        GameOverManager.Instance.TriggerGameOver(); // unified call
-    }
-
-    void GoToNextWanderPoint()
-    {
-        if (wanderPoints == null || wanderPoints.Length == 0) return;
-        for (int i = 0; i < wanderPoints.Length; i++)
-        {
-            currentWanderIndex = (currentWanderIndex + 1) % wanderPoints.Length;
-            if (wanderPoints[currentWanderIndex] != null)
-            {
-                agent.SetDestination(wanderPoints[currentWanderIndex].position);
-                return;
-            }
-        }
+        PlayAnim("Attack");
+        if (GameOverManager.Instance != null)
+            GameOverManager.Instance.TriggerGameOver();
     }
 
     private void OnDrawGizmosSelected()

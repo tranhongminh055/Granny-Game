@@ -1,4 +1,4 @@
-﻿using UnityEngine;
+using UnityEngine;
 using TMPro;
 
 public class PlayerKeyPickup : MonoBehaviour
@@ -80,9 +80,11 @@ public class PlayerKeyPickup : MonoBehaviour
         if (pickupHintText != null)
             pickupHintText.gameObject.SetActive(false);
 
-        GrannyAI granny = FindObjectOfType<GrannyAI>();
-        if (granny != null)
-            granny.HearSound(transform.position);
+        foreach (GrannyAI granny in FindObjectsOfType<GrannyAI>())
+        {
+            if (granny.enabled)
+                granny.HearSound(transform.position);
+        }
     }
 
     private void UpdateKeyCountUI()
