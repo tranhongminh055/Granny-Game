@@ -1,4 +1,4 @@
-﻿
+
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
@@ -19,7 +19,15 @@ public class IntroPanelManager : MonoBehaviour
     public float fadeDuration = 1f;           // Fade time for text/panel
     public bool lockCursorAfterStart = true;  // Lock cursor when starting
 
+    [Header("Menu Music")]
+    public AudioClip menuMusicClip;           // Background music played on intro menu
+    [Range(0f, 1f)]
+    public float menuMusicVolume = 0.7f;      // Menu music volume
+    public bool loopMenuMusic = true;         // Loop menu music while waiting to start
+    public float musicFadeOutDuration = 1f;   // Fade out duration when starting game
+
     private bool introActive = true;
+    private AudioSource menuAudioSource;
 
     void Start()
     {
@@ -37,8 +45,28 @@ public class IntroPanelManager : MonoBehaviour
         Cursor.lockState = CursorLockMode.None;
         Cursor.visible = true;
 
+        // Play menu music
+        PlayMenuMusic();
+
         // Begin intro sequence
         StartCoroutine(IntroSequence());
+    }
+
+    void PlayMenuMusic()
+    {
+        if (menuMusicClip == null) return;
+
+        menuAudioSource = GetComponent<AudioSource>();
+        if (menuAudioSource == null)
+            menuAudioSource = gameObject.AddComponent<AudioSource>();
+
+        menuAudioSource.clip = menuMusicClip;
+        menuAudioSource.volume = menuMusicVolume;
+        menuAudioSource.loop = loopMenuMusic;
+        menuAudioSource.playOnAwake = false;
+        menuAudioSource.spatialBlend = 0f; // 2D sound
+        menuAudioSource.ignoreListenerPause = true;
+        menuAudioSource.Play();
     }
 
     System.Collections.IEnumerator IntroSequence()
@@ -86,6 +114,10 @@ public class IntroPanelManager : MonoBehaviour
     {
         introActive = false;
 
+        // Fade out menu music smoothly in parallel
+        if (menuAudioSource != null && menuAudioSource.isPlaying)
+            StartCoroutine(FadeOutMenuMusic(musicFadeOutDuration));
+
         // Fade out entire panel background
         if (panelBackground != null)
             yield return StartCoroutine(FadeImage(panelBackground, 0f, fadeDuration));
@@ -107,6 +139,33 @@ public class IntroPanelManager : MonoBehaviour
         }
 
         Debug.Log("✅ Intro finished — game started!");
+    }
+
+    System.Collections.IEnumerator FadeOutMenuMusic(float duration)
+    {
+        if (menuAudioSource == null) yield break;
+
+        if (duration <= 0f)
+        {
+            menuAudioSource.Stop();
+            yield break;
+        }
+
+        float startVolume = menuAudioSource.volume;
+        float time = 0f;
+
+        while (time < duration && menuAudioSource != null)
+        {
+            time += Time.unscaledDeltaTime;
+            menuAudioSource.volume = Mathf.Lerp(startVolume, 0f, time / duration);
+            yield return null;
+        }
+
+        if (menuAudioSource != null)
+        {
+            menuAudioSource.volume = 0f;
+            menuAudioSource.Stop();
+        }
     }
 
     System.Collections.IEnumerator FadeImage(Image image, float targetAlpha, float duration)

@@ -1,4 +1,4 @@
-﻿using System.Collections;
+using System.Collections;
 using System.Linq;
 using UnityEngine;
 using UnityEngine.AI;
@@ -30,6 +30,7 @@ public class GrannyAI : MonoBehaviour
     private float investigateTimer = 0f;
     private float lastSeenTime = -999f;
     private Vector3 lastKnownPlayerPos;
+    private bool warnedOffNavMesh = false;
 
     private enum State { Wander, Investigate, Chase, Attack }
     private State state = State.Wander;
@@ -53,24 +54,52 @@ public class GrannyAI : MonoBehaviour
         if (agent == null) agent = GetComponent<NavMeshAgent>();
         if (animator == null) animator = GetComponent<Animator>();
 
-        animator.applyRootMotion = false;
+        if (animator != null)
+            animator.applyRootMotion = false;
 
-        agent.speed = wanderSpeed;
-        agent.stoppingDistance = 0.5f;
-        agent.angularSpeed = 120f;
-        agent.acceleration = 8f;
-        agent.isStopped = false;
+        if (agent != null)
+        {
+            agent.speed = wanderSpeed;
+            agent.stoppingDistance = 0.5f;
+            agent.angularSpeed = 240f;
+            agent.acceleration = 16f;
+            agent.isStopped = false;
+        }
     }
 
     void Start()
     {
-        if (wanderPoints.Length > 0 && agent.isOnNavMesh)
+        EnsureOnNavMesh();
+
+        if (wanderPoints != null && wanderPoints.Length > 0 && agent != null && agent.isOnNavMesh)
             GoToNextWanderPoint();
+    }
+
+    bool EnsureOnNavMesh()
+    {
+        if (agent == null) return false;
+        if (agent.isOnNavMesh) return true;
+
+        if (NavMesh.SamplePosition(transform.position, out NavMeshHit navHit, 25f, NavMesh.AllAreas))
+        {
+            agent.Warp(navHit.position);
+            return agent.isOnNavMesh;
+        }
+
+        if (!warnedOffNavMesh)
+        {
+            warnedOffNavMesh = true;
+            Debug.LogWarning("[GrannyAI] Granny is not on a NavMesh! Bake or enable the NavMeshSurface near Granny.");
+        }
+        return false;
     }
 
     void Update()
     {
-        if (playerCaught || agent == null || !agent.isOnNavMesh)
+        if (playerCaught || agent == null)
+            return;
+
+        if (!EnsureOnNavMesh())
             return;
 
         // Check if player visible
@@ -126,9 +155,9 @@ public class GrannyAI : MonoBehaviour
     {
         agent.isStopped = false;
         agent.speed = wanderSpeed;
-        animator?.Play(agent.velocity.magnitude > 0.1f ? "Walk" : "Idle");
+        PlayAnim(agent.velocity.magnitude > 0.1f ? "Walk" : "Idle");
 
-        if (!agent.pathPending && agent.remainingDistance < 0.5f)
+        if (!agent.pathPending && (!agent.hasPath || agent.remainingDistance <= agent.stoppingDistance + 0.5f || agent.pathStatus == NavMeshPathStatus.PathInvalid))
             GoToNextWanderPoint();
     }
 
@@ -139,9 +168,9 @@ public class GrannyAI : MonoBehaviour
         if (agent.destination != investigateTarget)
             agent.SetDestination(investigateTarget);
 
-        animator?.Play(agent.velocity.magnitude > 0.1f ? "Walk" : "Idle");
+        PlayAnim(agent.velocity.magnitude > 0.1f ? "Walk" : "Idle");
 
-        if (!agent.pathPending && agent.remainingDistance < 0.6f)
+        if (!agent.pathPending && agent.remainingDistance <= agent.stoppingDistance + 0.6f)
         {
             investigateTimer += Time.deltaTime;
             if (investigateTimer >= investigateTimeout)
@@ -155,13 +184,13 @@ public class GrannyAI : MonoBehaviour
 
         agent.isStopped = false;
         agent.speed = chaseSpeed;
-        agent.stoppingDistance = attackDistance;
+        agent.stoppingDistance = Mathf.Max(0.5f, attackDistance * 0.6f);
 
         // Update chase destination constantly
         if (agent.isOnNavMesh)
             agent.SetDestination(player.position);
 
-        animator?.Play(agent.velocity.magnitude > 0.1f ? "Run" : "Idle");
+        PlayAnim(agent.velocity.magnitude > 0.1f ? "Run" : "Idle");
 
         float dist = Vector3.Distance(transform.position, player.position);
 
@@ -189,6 +218,12 @@ public class GrannyAI : MonoBehaviour
 
     // --- HELPER METHODS ---
 
+    private void PlayAnim(string stateName)
+    {
+        if (animator != null && animator.runtimeAnimatorController != null)
+            animator.Play(stateName);
+    }
+
     private void ChangeState(State newState)
     {
         if (state == newState) return;
@@ -199,7 +234,7 @@ public class GrannyAI : MonoBehaviour
         if (newState == State.Wander || newState == State.Investigate)
             agent.stoppingDistance = 0.5f;
         else if (newState == State.Chase)
-            agent.stoppingDistance = attackDistance;
+            agent.stoppingDistance = Mathf.Max(0.5f, attackDistance * 0.6f);
 
         if (newState == State.Attack)
             agent.isStopped = true;
@@ -213,21 +248,44 @@ public class GrannyAI : MonoBehaviour
     {
         if (player == null) return false;
 
-        Vector3 origin = transform.position + Vector3.up * 1.2f;
-        Vector3 dir = (player.position + Vector3.up - origin).normalized;
-        float dist = Vector3.Distance(origin, player.position + Vector3.up);
+        float eyeHeight = agent != null ? Mathf.Max(1.2f, agent.height * 0.5f) : 1.5f;
+        Vector3 origin = transform.position + Vector3.up * eyeHeight;
+
+        Vector3 targetPos = player.position + Vector3.up * 1.5f;
+        CharacterController playerCC = player.GetComponent<CharacterController>();
+        if (playerCC != null)
+            targetPos = player.TransformPoint(playerCC.center);
+
+        Vector3 toPlayer = targetPos - origin;
+        float dist = toPlayer.magnitude;
+        if (dist > viewRadius) return false;
+        if (dist <= 0.01f) return true;
+
+        Vector3 dir = toPlayer / dist;
         float angle = Vector3.Angle(transform.forward, dir);
 
-        if (angle < viewAngle / 2f && dist < viewRadius)
+        // Allow detection within view cone, or in close proximity regardless of facing
+        bool withinCone = viewAngle >= 360f || angle <= viewAngle * 0.5f || dist <= viewRadius * 0.4f;
+        if (!withinCone) return false;
+
+        RaycastHit[] hits = Physics.RaycastAll(origin, dir, dist, ~0, QueryTriggerInteraction.Ignore);
+        System.Array.Sort(hits, (a, b) => a.distance.CompareTo(b.distance));
+
+        UnityEngine.Debug.DrawRay(origin, dir * dist, Color.red);
+
+        foreach (RaycastHit hit in hits)
         {
-            if (Physics.Raycast(origin, dir, out RaycastHit hit, dist, ~0, QueryTriggerInteraction.Ignore))
-            {
-                UnityEngine.Debug.DrawRay(origin, dir * dist, Color.red);
-                if (hit.collider != null && (hit.collider.transform == player || hit.collider.transform.IsChildOf(player)))
-                    return true;
-            }
+            if (hit.collider == null) continue;
+            // Ignore Granny's own colliders
+            if (hit.collider.transform == transform || hit.collider.transform.IsChildOf(transform))
+                continue;
+
+            // First obstacle hit: if it's the player, Granny sees them; otherwise a wall blocks sight
+            return hit.collider.transform == player || hit.collider.transform.IsChildOf(player);
         }
-        return false;
+
+        // No obstacle between Granny and Player
+        return true;
     }
 
     public void HearSound(Vector3 soundPosition)
@@ -282,9 +340,16 @@ public class GrannyAI : MonoBehaviour
 
     void GoToNextWanderPoint()
     {
-        if (wanderPoints.Length == 0) return;
-        currentWanderIndex = (currentWanderIndex + 1) % wanderPoints.Length;
-        agent.SetDestination(wanderPoints[currentWanderIndex].position);
+        if (wanderPoints == null || wanderPoints.Length == 0) return;
+        for (int i = 0; i < wanderPoints.Length; i++)
+        {
+            currentWanderIndex = (currentWanderIndex + 1) % wanderPoints.Length;
+            if (wanderPoints[currentWanderIndex] != null)
+            {
+                agent.SetDestination(wanderPoints[currentWanderIndex].position);
+                return;
+            }
+        }
     }
 
     private void OnDrawGizmosSelected()

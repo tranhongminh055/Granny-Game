@@ -2441,6 +2441,10 @@ MonoBehaviour:
   secondTextDelay: 2
   fadeDuration: 1
   lockCursorAfterStart: 1
+  menuMusicClip: {fileID: 8300000, guid: 0d755da139449b44a82a5339e4a840d7, type: 3}
+  menuMusicVolume: 0.7
+  loopMenuMusic: 1
+  musicFadeOutDuration: 1
 --- !u!4 &507646186 stripped
 Transform:
   m_CorrespondingSourceObject: {fileID: 8868624365877255926, guid: 5f4a5de8343649040aac26b8e55e4ac4,
