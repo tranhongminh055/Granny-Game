@@ -22,6 +22,14 @@ public class GrannyAI : MonoBehaviour
     public float investigateTimeout = 6f;
     public float soundReactionRadius = 20f;
 
+    [Header("Smart & Hard AI Settings")]
+    public float footstepHearingRadius = 32f;   // Hears moving player through walls within this range
+    public float footstepSpeedThreshold = 3.5f; // Player speed needed to make audible footsteps
+    public float predictLeadTime = 0.45f;       // Lead target when chasing to cut off corners
+    [Range(0f, 1f)]
+    public float huntPatrolBias = 0.4f;         // Chance to patrol toward player's general area
+    public float difficultyScalePerKey = 0.15f; // Speed & senses boost per key collected
+
     [Header("Debug")]
     public bool debugLogs = true;
 
@@ -29,11 +37,18 @@ public class GrannyAI : MonoBehaviour
     private State state = State.Wander;
 
     private int currentWanderIndex = 0;
+    private int lastWanderIndex = -1;
     private Vector3 investigateTarget;
-    private float investigateTimer = 0f;
     private float lastSeenTime = -999f;
     private Vector3 lastKnownPlayerPos;
-    private bool isAttacking = false;
+    private Vector3 prevPlayerPos;
+    private Vector3 playerVelocity;
+    private float nextFootstepCheckTime = 0f;
+    private float baseWanderSpeed;
+    private float baseChaseSpeed;
+    private float baseViewRadius;
+    private float baseHearingRadius;
+    private int alertLevel = 0;
     private bool playerCaught = false;
     private float nextDebugTime = 0f;
     private float directChaseUntil = 0f;
@@ -82,12 +97,23 @@ public class GrannyAI : MonoBehaviour
         if (animator != null)
             animator.applyRootMotion = false;
 
+        // Boost base stats for a smarter, more dangerous Granny
+        wanderSpeed = Mathf.Max(wanderSpeed, 9.5f);
+        chaseSpeed = Mathf.Max(chaseSpeed, 18.5f);
+        viewAngle = Mathf.Max(viewAngle, 145f);
+        memoryDuration = Mathf.Max(memoryDuration, 7f);
+
+        baseWanderSpeed = wanderSpeed;
+        baseChaseSpeed = chaseSpeed;
+        baseViewRadius = viewRadius;
+        baseHearingRadius = footstepHearingRadius;
+
         // We move the Transform ourselves in LateUpdate.
         agent.updatePosition = false;
         agent.updateRotation = false;
         agent.radius = Mathf.Min(agent.radius, 1.2f);
-        agent.angularSpeed = 360f;
-        agent.acceleration = 40f;
+        agent.angularSpeed = 420f;
+        agent.acceleration = 50f;
         agent.autoBraking = false;
         agent.stoppingDistance = 0.5f;
         agent.speed = wanderSpeed;
@@ -95,11 +121,13 @@ public class GrannyAI : MonoBehaviour
         desiredPosition = transform.position;
         desiredRotation = transform.rotation;
         lastProgressPos = desiredPosition;
+        if (player != null) prevPlayerPos = player.position;
         reusablePath = new NavMeshPath();
     }
 
     void Start()
     {
+        if (player != null) prevPlayerPos = player.position;
         SnapAgentToNavMesh();
 
         if (debugLogs)
@@ -123,6 +151,15 @@ public class GrannyAI : MonoBehaviour
     {
         if (playerCaught || player == null) return;
 
+        // Track player velocity for footstep hearing & predictive chase interception
+        if (Time.deltaTime > 0.0001f)
+        {
+            Vector3 instantVel = (player.position - prevPlayerPos) / Time.deltaTime;
+            instantVel.y = 0f;
+            playerVelocity = Vector3.Lerp(playerVelocity, instantVel, 8f * Time.deltaTime);
+            prevPlayerPos = player.position;
+        }
+
         bool sees = PlayerInSight();
         float dist = FlatDistance(transform.position, player.position);
 
@@ -132,6 +169,17 @@ public class GrannyAI : MonoBehaviour
             lastKnownPlayerPos = player.position;
             if (state != State.Chase && state != State.Attack)
                 ChangeState(State.Chase);
+        }
+        else if (Time.time >= nextFootstepCheckTime && state != State.Chase && state != State.Attack)
+        {
+            // Listen for player footsteps nearby (even through walls)
+            nextFootstepCheckTime = Time.time + 0.35f;
+            if (dist <= footstepHearingRadius && playerVelocity.magnitude >= footstepSpeedThreshold)
+            {
+                investigateTarget = player.position;
+                if (state != State.Investigate)
+                    ChangeState(State.Investigate);
+            }
         }
 
         switch (state)
@@ -195,6 +243,18 @@ public class GrannyAI : MonoBehaviour
             ResetStuckTracker();
             GoToNextWanderPoint();
             moved = MoveAlongAgentPath(wanderSpeed);
+
+            // Absolute failsafe: if NavMesh still has no path, walk directly toward current waypoint
+            if (!moved && wanderPoints != null && wanderPoints.Length > 0)
+            {
+                Transform wp = wanderPoints[currentWanderIndex % wanderPoints.Length];
+                if (wp != null)
+                {
+                    moved = MoveDirect(wp.position, wanderSpeed);
+                    if (!moved || FlatDistance(desiredPosition, wp.position) <= 3f)
+                        currentWanderIndex = (currentWanderIndex + 1) % wanderPoints.Length;
+                }
+            }
         }
 
         PlayAnim(moved ? "Walk" : "Idle");
@@ -202,7 +262,9 @@ public class GrannyAI : MonoBehaviour
 
     void DoInvestigate()
     {
-        agent.speed = wanderSpeed;
+        // Move faster when investigating sounds (alerted)
+        float alertSpeed = Mathf.Lerp(wanderSpeed, chaseSpeed, 0.45f);
+        agent.speed = alertSpeed;
         if (!agent.isOnNavMesh)
         {
             SnapAgentToNavMesh();
@@ -214,7 +276,7 @@ public class GrannyAI : MonoBehaviour
         if ((agent.destination - investigateTarget).sqrMagnitude > 1f)
             agent.SetDestination(investigateTarget);
 
-        bool moved = MoveAlongAgentPath(wanderSpeed);
+        bool moved = MoveAlongAgentPath(alertSpeed);
         PlayAnim("Walk");
 
         // Never stand still waiting: once reached or blocked, immediately resume continuous patrol
@@ -264,18 +326,27 @@ public class GrannyAI : MonoBehaviour
         Vector3 before = desiredPosition;
         float expectedStep = chaseSpeed * Time.deltaTime;
 
+        // Predict slightly ahead of a running player to cut off corners/doorways
+        Vector3 chaseTarget = sees ? player.position : lastKnownPlayerPos;
+        if (sees && dist > attackDistance + 4f && playerVelocity.magnitude > 2f)
+        {
+            Vector3 predicted = player.position + Vector3.ClampMagnitude(playerVelocity * predictLeadTime, 12f);
+            if (!WouldHitWall(player.position, (predicted - player.position).normalized, Vector3.Distance(player.position, predicted), out _))
+                chaseTarget = predicted;
+        }
+
         // 1) Use NavMesh only if its path really ends where Granny can attack from
         //    (Granny may stand on a small, disconnected NavMesh island).
         if (agent.isOnNavMesh && Time.time >= directChaseUntil)
         {
             agent.speed = chaseSpeed;
-            agent.SetDestination(player.position);
+            agent.SetDestination(chaseTarget);
 
             if (!agent.pathPending && agent.hasPath && agent.path.corners.Length >= 2)
             {
                 Vector3 pathEnd = agent.path.corners[agent.path.corners.Length - 1];
                 bool reachesPlayer = agent.pathStatus == NavMeshPathStatus.PathComplete
-                                     && FlatDistance(pathEnd, player.position) <= attackDistance + 0.5f;
+                                     && FlatDistance(pathEnd, chaseTarget) <= attackDistance + 1.5f;
 
                 if (reachesPlayer)
                 {
@@ -294,11 +365,10 @@ public class GrannyAI : MonoBehaviour
             }
         }
 
-        // 2) Fallback: go straight at the player (visible) or their last known position
+        // 2) Fallback: go straight at the chase target
         if (!moved)
         {
-            Vector3 target = sees ? player.position : lastKnownPlayerPos;
-            moved = MoveDirect(target, chaseSpeed);
+            moved = MoveDirect(chaseTarget, chaseSpeed);
         }
 
         PlayAnim(moved ? "Run" : "Idle");
@@ -339,8 +409,8 @@ public class GrannyAI : MonoBehaviour
         if (step.sqrMagnitude > dir.sqrMagnitude) step = dir;
 
         Vector3 newNavPos = navPos + step;
-        // Stick to the NavMesh surface height, keeping the agent's base offset.
-        if (NavMesh.SamplePosition(newNavPos, out NavMeshHit hit, 5f, NavMesh.AllAreas))
+        // Stick to the NavMesh surface height using a small radius so it never snaps through a wall
+        if (NavMesh.SamplePosition(newNavPos, out NavMeshHit hit, 1.5f, NavMesh.AllAreas))
             newNavPos = hit.position;
 
         desiredPosition = newNavPos + Vector3.up * agent.baseOffset;
@@ -349,7 +419,7 @@ public class GrannyAI : MonoBehaviour
         return true;
     }
 
-    // Moves straight toward target at constant height, sliding along walls.
+    // Moves straight toward target at constant height, sliding along walls without clipping through them.
     bool MoveDirect(Vector3 target, float speed)
     {
         Vector3 dir = target - desiredPosition;
@@ -360,7 +430,7 @@ public class GrannyAI : MonoBehaviour
         float stepLen = speed * Time.deltaTime;
         Vector3 move = dir * stepLen;
 
-        if (IsBlocked(desiredPosition, dir, stepLen, out Vector3 wallNormal))
+        if (WouldHitWall(desiredPosition, dir, stepLen, out Vector3 wallNormal))
         {
             // Try sliding along the wall, then steering left/right around door frames
             Vector3 slide = Vector3.ProjectOnPlane(dir, wallNormal);
@@ -370,15 +440,15 @@ public class GrannyAI : MonoBehaviour
                 slide.sqrMagnitude > 0.01f ? slide.normalized : Vector3.zero,
                 Quaternion.Euler(0f, 45f, 0f) * dir,
                 Quaternion.Euler(0f, -45f, 0f) * dir,
-                Quaternion.Euler(0f, 80f, 0f) * dir,
-                Quaternion.Euler(0f, -80f, 0f) * dir,
+                Quaternion.Euler(0f, 75f, 0f) * dir,
+                Quaternion.Euler(0f, -75f, 0f) * dir,
             };
 
             bool found = false;
             foreach (Vector3 opt in options)
             {
                 if (opt == Vector3.zero) continue;
-                if (!IsBlocked(desiredPosition, opt, stepLen, out _))
+                if (!WouldHitWall(desiredPosition, opt, stepLen, out _))
                 {
                     move = opt * stepLen;
                     found = true;
@@ -396,7 +466,7 @@ public class GrannyAI : MonoBehaviour
         FaceDirection(dir);
 
         // Re-sync the NavMeshAgent if we're over NavMesh again.
-        if (NavMesh.SamplePosition(FeetPosition(desiredPosition), out NavMeshHit hit, 3f, NavMesh.AllAreas))
+        if (NavMesh.SamplePosition(FeetPosition(desiredPosition), out NavMeshHit hit, 2f, NavMesh.AllAreas))
         {
             if (!agent.isOnNavMesh) agent.Warp(hit.position);
             else agent.nextPosition = hit.position;
@@ -404,22 +474,33 @@ public class GrannyAI : MonoBehaviour
         return true;
     }
 
-    // Sphere-casts at body height, ignoring Granny's and the player's colliders.
-    bool IsBlocked(Vector3 from, Vector3 dir, float distance, out Vector3 normal)
+    // Waist-height raycast check for direct movement so Granny doesn't walk through solid walls
+    // while still fitting cleanly under doorway headers and over floor steps.
+    bool WouldHitWall(Vector3 fromPos, Vector3 dir, float stepDist, out Vector3 normal)
     {
         normal = Vector3.zero;
-        const float radius = 0.6f;
-        RaycastHit[] hits = Physics.SphereCastAll(from, radius, dir, distance + 0.3f, ~0, QueryTriggerInteraction.Ignore);
+        Vector3 feet = FeetPosition(fromPos);
+
+        const float bodyClearance = 0.75f;
+        float checkDist = stepDist + bodyClearance;
+        Vector3 origin = feet + Vector3.up * 3.8f;
+
         float best = float.MaxValue;
-        foreach (RaycastHit h in hits)
+        RaycastHit[] hits = Physics.RaycastAll(origin, dir, checkDist, ~0, QueryTriggerInteraction.Ignore);
+        foreach (RaycastHit hit in hits)
         {
-            if (h.collider == null) continue;
-            Transform t = h.collider.transform;
+            if (hit.collider == null) continue;
+            Transform t = hit.collider.transform;
             if (t == transform || t.IsChildOf(transform)) continue;
             if (player != null && (t == player || t.IsChildOf(player))) continue;
-            if (h.distance <= 0f) continue; // already overlapping (e.g. floor) -> ignore
-            if (Vector3.Dot(h.normal, Vector3.up) > 0.7f) continue; // floor-like surface
-            if (h.distance < best) { best = h.distance; normal = h.normal; }
+            if (hit.collider.CompareTag("Key")) continue;
+            if (Mathf.Abs(hit.normal.y) > 0.5f) continue; // ignore floors, ramps, and ceilings
+
+            if (hit.distance < best)
+            {
+                best = hit.distance;
+                normal = hit.normal;
+            }
         }
         return best < float.MaxValue;
     }
@@ -428,7 +509,7 @@ public class GrannyAI : MonoBehaviour
     {
         dir.y = 0f;
         if (dir.sqrMagnitude < 0.0001f) return;
-        desiredRotation = Quaternion.Slerp(desiredRotation, Quaternion.LookRotation(dir), 10f * Time.deltaTime);
+        desiredRotation = Quaternion.Slerp(desiredRotation, Quaternion.LookRotation(dir), 14f * Time.deltaTime);
     }
 
     void GoToNextWanderPoint()
@@ -436,32 +517,71 @@ public class GrannyAI : MonoBehaviour
         if (wanderPoints == null || wanderPoints.Length == 0 || !agent.isOnNavMesh) return;
 
         Vector3 feet = FeetPosition(desiredPosition);
+        if (NavMesh.SamplePosition(feet, out NavMeshHit startHit, 10f, NavMesh.AllAreas))
+            feet = startHit.position;
+
         int count = wanderPoints.Length;
+
+        // Smart hunt bias: frequently prefer reachable waypoints closer to the player's general region
+        // (increases as player collects more keys) without repeating the last visited waypoint
+        float effectiveHuntBias = Mathf.Clamp01(huntPatrolBias + alertLevel * 0.15f);
+        bool huntTowardPlayer = player != null && Random.value < effectiveHuntBias;
+
+        int bestIdx = -1;
+        float bestScore = float.MaxValue;
+        NavMeshPath bestPath = null;
         int startIndex = Random.Range(0, count);
 
-        // Pick a waypoint that is actually reachable (PathComplete) and not right next to Granny
         for (int i = 0; i < count; i++)
         {
             int idx = (startIndex + i) % count;
+            if (idx == currentWanderIndex || idx == lastWanderIndex) continue;
+
             Transform wp = wanderPoints[idx];
             if (wp == null) continue;
-            if (FlatDistance(desiredPosition, wp.position) < 4f) continue;
+            if (FlatDistance(desiredPosition, wp.position) < 5f) continue;
 
-            if (NavMesh.CalculatePath(feet, wp.position, NavMesh.AllAreas, reusablePath)
-                && reusablePath.status == NavMeshPathStatus.PathComplete
-                && reusablePath.corners.Length >= 2)
+            // Project waypoint onto NavMesh first (waypoints under ALLpoints sit several units above the floor!)
+            if (!NavMesh.SamplePosition(wp.position, out NavMeshHit wpHit, 15f, NavMesh.AllAreas))
+                continue;
+
+            NavMeshPath candidatePath = new NavMeshPath();
+            if (NavMesh.CalculatePath(feet, wpHit.position, NavMesh.AllAreas, candidatePath)
+                && candidatePath.status == NavMeshPathStatus.PathComplete
+                && candidatePath.corners.Length >= 2)
             {
-                currentWanderIndex = idx;
-                agent.SetPath(reusablePath);
-                ResetStuckTracker();
-                return;
+                if (!huntTowardPlayer)
+                {
+                    lastWanderIndex = currentWanderIndex;
+                    currentWanderIndex = idx;
+                    agent.SetPath(candidatePath);
+                    ResetStuckTracker();
+                    return;
+                }
+
+                float distToPlayer = FlatDistance(wpHit.position, player.position);
+                if (distToPlayer < bestScore)
+                {
+                    bestScore = distToPlayer;
+                    bestIdx = idx;
+                    bestPath = candidatePath;
+                }
             }
         }
 
-        // Fallback if no complete waypoint path was found: sample a reachable NavMesh point at least 6 units away
-        for (int attempt = 0; attempt < 10; attempt++)
+        if (bestIdx >= 0 && bestPath != null)
         {
-            Vector3 randomOffset = Random.insideUnitSphere * 30f;
+            lastWanderIndex = currentWanderIndex;
+            currentWanderIndex = bestIdx;
+            agent.SetPath(bestPath);
+            ResetStuckTracker();
+            return;
+        }
+
+        // Fallback if no complete waypoint path was found: sample a reachable NavMesh point at least 6 units away
+        for (int attempt = 0; attempt < 12; attempt++)
+        {
+            Vector3 randomOffset = Random.insideUnitSphere * 35f;
             randomOffset.y = 0f;
             if (NavMesh.SamplePosition(feet + randomOffset, out NavMeshHit hit, 15f, NavMesh.AllAreas)
                 && FlatDistance(feet, hit.position) >= 6f
@@ -476,14 +596,30 @@ public class GrannyAI : MonoBehaviour
         }
     }
 
+    public void OnKeyCollected(int keysCollected, Vector3 keyPos)
+    {
+        alertLevel = keysCollected;
+        float mult = 1f + alertLevel * difficultyScalePerKey;
+        wanderSpeed = baseWanderSpeed * mult;
+        chaseSpeed = baseChaseSpeed * mult;
+        viewRadius = baseViewRadius * mult;
+        footstepHearingRadius = baseHearingRadius * (1f + alertLevel * 0.2f);
+
+        // Immediately rush toward the sound of the picked-up key
+        investigateTarget = keyPos;
+        if (state != State.Chase && state != State.Attack)
+            ChangeState(State.Investigate);
+
+        if (debugLogs)
+            Debug.Log($"[GrannyAI] Enraged (level {alertLevel})! chaseSpeed={chaseSpeed:F1}, hearing={footstepHearingRadius:F1}");
+    }
+
     // ---------------------------------------------------------------- HELPERS
 
     void ChangeState(State newState)
     {
         if (state == newState) return;
         state = newState;
-        isAttacking = false;
-        investigateTimer = 0f;
         ResetStuckTracker();
         if (debugLogs)
             Debug.Log($"[GrannyAI] State -> {newState} | dist={(player ? FlatDistance(transform.position, player.position).ToString("F1") : "N/A")}");
@@ -553,16 +689,13 @@ public class GrannyAI : MonoBehaviour
 
     IEnumerator AttackPlayer()
     {
-        isAttacking = true;
         PlayAnim("Attack");
-        yield return new WaitForSeconds(0.4f);
+        yield return new WaitForSeconds(0.28f);
 
-        if (player != null && FlatDistance(transform.position, player.position) <= attackDistance + 2f)
+        if (player != null && FlatDistance(transform.position, player.position) <= attackDistance + 2.2f)
             PlayerCaught();
         else
             ChangeState(State.Chase);
-
-        isAttacking = false;
     }
 
     void PlayerCaught()
